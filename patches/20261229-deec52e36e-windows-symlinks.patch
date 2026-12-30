@@ -1,0 +1,288 @@
+Description: Support locked files (native NTFS symlinks) on Windows
+ Opt-in via `git config annex.windowssymlinks true` (together with
+ core.symlinks=true) before `git annex init`. When set, init probes whether
+ a symlink can actually be created (needs Windows Developer Mode or the
+ SeCreateSymbolicLinkPrivilege) and, if so, does not treat the filesystem as
+ crippled, so files are added locked as on unix.
+ .
+ - Utility/RawFilePath: unix-compat's createSymbolicLink is `unsupported` on
+   Windows; use directory's createFileLink instead. Keep the link target
+   relative (only converting / to \), and convert \ back to / when reading.
+   setFileMode follows symlinks, like chmod on unix.
+ - Annex/Init: opt-in symlink probe on Windows.
+ - Annex/Ingest: do not hard link to the lockdown tmp dir on Windows; hard
+   links share the read-only attribute, so the frozen worktree file could
+   not be deleted to replace it with a symlink.
+ - Command/Fsck: compare link targets in internal git path form; previously
+   fsck "fixed" every symlink on Windows.
+ - Command/Import: make a locked-down duplicate writable before deleting it
+   (--clean-duplicates); Windows does not allow deleting read-only files.
+ - Test/Framework: GIT_ANNEX_TEST_WINDOWS_SYMLINKS=1 enables the locked and
+   unlocked test modes on Windows; pass --test-git-config to git clone too
+   (so core.symlinks applies at checkout) and use --replace-all; set
+   MSYS=winsymlinks:nativestrict so msys cp copies symlinks as symlinks.
+ .
+ Tested on Windows 11, NTFS, Developer Mode, GHC 9.12.5:
+   git annex test -J4                                  167/167 OK
+   GIT_ANNEX_TEST_WINDOWS_SYMLINKS=1 git annex test -J4 \
+     --test-git-config core.symlinks=true \
+     --test-git-config annex.windowssymlinks=true      369/369 OK
+Author: mutr
+Forwarded: no
+Last-Update: 2026-12-30
+SPDX-FileCopyrightText: 2026 mutr
+SPDX-License-Identifier: AGPL-3.0-or-later
+
+diff --git a/Annex/Ingest.hs b/Annex/Ingest.hs
+index fb5c12d21b..50e1a0679f 100644
+--- a/Annex/Ingest.hs
++++ b/Annex/Ingest.hs
+@@ -5,7 +5,7 @@
+  - Licensed under the GNU AGPL version 3 or higher.
+  -}
+ 
+-{-# LANGUAGE OverloadedStrings #-}
++{-# LANGUAGE OverloadedStrings, CPP #-}
+ 
+ module Annex.Ingest (
+ 	LockedDown(..),
+@@ -94,7 +94,10 @@ lockDown cfg file = either
+ 	=<< lockDown' cfg file
+ 
+ lockDown' :: LockDownConfig -> OsPath -> Annex (Either SomeException LockedDown)
+-lockDown' cfg file = tryNonAsync $ ifM crippledFileSystem
++lockDown' cfg file = tryNonAsync $ ifM (pure onwindows <||> crippledFileSystem)
++	-- On Windows, hard links share the read-only attribute, so once
++	-- the content is frozen, the worktree file could not be deleted
++	-- to replace it with a symlink. Avoid the hard link there.
+ 	( nohardlink
+ 	, case hardlinkFileTmpDir cfg of
+ 		Nothing -> nohardlink
+@@ -416,3 +419,10 @@ addingExistingLink f k a = do
+ 			<> " Its content is not available in this repository."
+ 			<> " (Maybe " <> QuotedPath f <> " was copied from another repository?)"
+ 	a
++
++onwindows :: Bool
++#ifdef mingw32_HOST_OS
++onwindows = True
++#else
++onwindows = False
++#endif
+diff --git a/Annex/Init.hs b/Annex/Init.hs
+index 0d1658031a..97e37b5c21 100644
+--- a/Annex/Init.hs
++++ b/Annex/Init.hs
+@@ -70,6 +70,10 @@ import qualified Utility.LockFile.Posix as Posix
+ import qualified Data.Map as M
+ import qualified Data.Set as S
+ import Control.Monad.IO.Class (MonadIO)
++#ifdef mingw32_HOST_OS
++import qualified Utility.RawFilePath as R
++import qualified Utility.FileIO as F
++#endif
+ #ifndef mingw32_HOST_OS
+ import System.PosixCompat.Files (ownerReadMode, isNamedPipe)
+ import Data.Either
+@@ -321,11 +325,39 @@ isCrippledFileSystem = do
+ 	return (fromMaybe True r)
+ 
+ isCrippledFileSystem' :: Annex (Maybe Bool, [String])
++#ifdef mingw32_HOST_OS
++{- On Windows, the filesystem is treated as crippled, unless
++ - annex.windowssymlinks is set and symlinks can actually be created
++ - (which needs Developer Mode or the SeCreateSymbolicLinkPrivilege). -}
++isCrippledFileSystem' = do
++	enabled <- maybe False (fromMaybe False . Git.Config.isTrueFalse')
++		<$> getConfigMaybe (annexConfig "windowssymlinks")
++	if enabled
++		then withEventuallyCleanedOtherTmp probeWindowsSymlinks
++		else return (Just True, [])
++
++probeWindowsSymlinks :: OsPath -> Annex (Maybe Bool, [String])
++probeWindowsSymlinks tmp = liftIO $ catchDefaultIO (Just True, [failmsg]) $ do
++	let f = tmp </> literalOsPath "gaprobe"
++	let f2 = tmp </> literalOsPath "gaprobe2"
++	removeWhenExistsWith removeFile f2
++	F.writeFile' f ""
++	R.createSymbolicLink (fromOsPath (literalOsPath "gaprobe")) (fromOsPath f2)
++	t <- R.readSymbolicLink (fromOsPath f2)
++	removeWhenExistsWith removeFile f2
++	removeWhenExistsWith removeFile f
++	return $ if t == fromOsPath (literalOsPath "gaprobe")
++		then (Just False, [])
++		else (Just True, [failmsg])
++  where
++	failmsg = "annex.windowssymlinks is set, but unable to create a symlink. (Is Windows Developer Mode enabled?)"
++#else
+ isCrippledFileSystem' = withEventuallyCleanedOtherTmp $ \tmp ->
+ 	probeCrippledFileSystem' tmp
+ 		(Just (freezeContent' UnShared))
+ 		(Just (thawContent' UnShared))
+ 		=<< hasFreezeHook
++#endif
+ 
+ probeCrippledFileSystem'
+ 	:: (MonadIO m, MonadCatch m)
+diff --git a/Command/Fsck.hs b/Command/Fsck.hs
+index 382e4f5856..8ed060bff5 100644
+--- a/Command/Fsck.hs
++++ b/Command/Fsck.hs
+@@ -247,7 +247,9 @@ fixLink key file = do
+ 	return True
+   where
+ 	go want have
+-		| want /= fromInternalGitPath have = do
++		-- gitAnnexLink returns an internal git path (with '/'
++		-- separators, even on Windows), so compare in that form.
++		| toInternalGitPath want /= toInternalGitPath have = do
+ 			showNote "fixing link"
+ 			createWorkTreeDirectory (parentDir file)
+ 			liftIO $ removeFile file
+diff --git a/Command/Import.hs b/Command/Import.hs
+index 7d5e3a7213..4673a02adc 100644
+--- a/Command/Import.hs
++++ b/Command/Import.hs
+@@ -23,6 +23,7 @@ import Types.KeySource
+ import Annex.CheckIgnore
+ import Annex.NumCopies
+ import Annex.FileMatcher
++import Utility.FileMode (allowWrite)
+ import Annex.Ingest
+ import Annex.InodeSentinal
+ import Annex.Import
+@@ -167,7 +168,11 @@ startLocal o addunlockedmatcher largematcher mode (srcfile, destfile) =
+ 		showNote $ UnquotedString $ "duplicate of " ++ serializeKey k
+ 		verifyExisting k destfile
+ 			( do
+-				liftIO $ removeFile srcfile
++				-- lockDown removed the write bit; on Windows
++				-- that prevents deleting the file.
++				liftIO $ do
++					void $ tryIO $ allowWrite srcfile
++					removeFile srcfile
+ 				next $ return True
+ 			, do
+ 				warning "Could not verify that the content is still present in the annex; not removing from the import location."
+diff --git a/Test/Framework.hs b/Test/Framework.hs
+index 383ac00564..b62f69e67b 100644
+--- a/Test/Framework.hs
++++ b/Test/Framework.hs
+@@ -269,13 +269,20 @@ newCloneRepoConfig = CloneRepoConfig
+ clonerepo :: FilePath -> FilePath -> CloneRepoConfig -> IO FilePath
+ clonerepo old new cfg = do
+ 	cleanupTestDir new
++	-- Pass the test git configs to git clone too, so they are
++	-- in effect when the work tree is checked out (eg core.symlinks).
++	gc <- testGitConfig . testOptions <$> getTestMode
++	let gcparams = concatMap
++		(\case
++			(Git.Types.ConfigKey k, Git.Types.ConfigValue v) ->
++				["-c", decodeBS k ++ "=" ++ decodeBS v]
++			(Git.Types.ConfigKey _, Git.Types.NoConfigValue) -> [])
++		gc
+ 	let cloneparams = catMaybes
+ 		[ Just "-q"
+ 		, if bareClone cfg then Just "--bare" else Nothing
+ 		, if sharedClone cfg then Just "--shared" else Nothing
+-		, Just old
+-		, Just new
+-		]
++		] ++ gcparams ++ [old, new]
+ 	git "clone" cloneparams "git clone"
+ 	configrepo new
+ 	intopdir new $ do
+@@ -308,7 +315,7 @@ configrepo dir = intopdir dir $ do
+ 	gc <- testGitConfig . testOptions <$> getTestMode
+ 	forM_ gc $ \case
+ 		(Git.Types.ConfigKey k, Git.Types.ConfigValue v) -> 
+-			git "config" [decodeBS k, decodeBS v]
++			git "config" ["--replace-all", decodeBS k, decodeBS v]
+ 				"git config from test options"
+ 		(Git.Types.ConfigKey _, Git.Types.NoConfigValue) -> noop
+ 
+@@ -328,6 +335,9 @@ setTestEnv a = Utility.Tmp.Dir.withTmpDir (literalOsPath "testhome") $ \tmphome
+ 	tmphomeabs <- fromOsPath <$> absPath tmphome
+ 	{- Prevent global git configs from affecting the test suite. -}
+ 	Utility.Env.Set.setEnv "HOME" tmphomeabs True
++	{- Make msys utilities such as cp handle native Windows symlinks
++	 - (including dangling ones) as symlinks. -}
++	Utility.Env.Set.setEnv "MSYS" "winsymlinks:nativestrict" True
+ 	Utility.Env.Set.setEnv "XDG_CONFIG_HOME" tmphomeabs True
+ 	Utility.Env.Set.setEnv "GIT_CONFIG_NOSYSTEM" "1" True
+ 	
+@@ -870,10 +880,17 @@ parallelTestRunner numjobs opts mkts
+ 
+ 	go Nothing = summarizeresults $ withConcurrentOutput $ do
+ 		ensuredir tmpdir
+-		crippledfilesystem <- fromMaybe False . fst 
++		probedcrippled <- fromMaybe False . fst 
+ 			<$> Annex.Init.probeCrippledFileSystem'
+ 				(toOsPath tmpdir)
+ 				Nothing Nothing False
++		-- On Windows, the probe always reports a crippled
++		-- filesystem. Setting this lets the locked and unlocked
++		-- test modes run with annex.windowssymlinks (which also
++		-- needs to be passed via --test-git-config, along with
++		-- core.symlinks=true).
++		forcesymlinks <- isJust <$> Utility.Env.getEnv "GIT_ANNEX_TEST_WINDOWS_SYMLINKS"
++		let crippledfilesystem = probedcrippled && not forcesymlinks
+ 		let ts = mkts' crippledfilesystem
+ 		let warnings = fst (tastyParser opts ts)
+ 		unless (null warnings) $ do
+diff --git a/Utility/RawFilePath.hs b/Utility/RawFilePath.hs
+index 33d69230ac..22e26f79c2 100644
+--- a/Utility/RawFilePath.hs
++++ b/Utility/RawFilePath.hs
+@@ -45,14 +45,32 @@ import qualified System.Directory as D
+ import Utility.FileSystemEncoding
+ import Utility.Path.Windows
+ 
++{- Windows symlink targets use backslashes; git and git-annex expect
++ - forward slashes, as on unix. -}
+ readSymbolicLink :: RawFilePath -> IO RawFilePath
+-readSymbolicLink f = toRawFilePath <$> P.readSymbolicLink (fromRawFilePath f)
++readSymbolicLink f = do
++	f' <- fromRawFilePath <$> convertToWindowsNativeNamespace f
++	toRawFilePath . map tounix <$> D.getSymbolicLinkTarget f'
++  where
++	tounix '\\' = '/'
++	tounix c = c
+ 
++{- unix-compat does not support creating symlinks on Windows, so use
++ - the directory library, which calls CreateSymbolicLinkW with
++ - SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE (needs Developer Mode
++ - or the SeCreateSymbolicLinkPrivilege).
++ -
++ - The link target is stored as given (only converting slashes), so
++ - relative targets stay relative, as git-annex requires. Only the
++ - link's own path is converted to the native namespace. -}
+ createSymbolicLink :: RawFilePath -> RawFilePath -> IO ()
+ createSymbolicLink a b = do
+-	a' <- fromRawFilePath <$> convertToWindowsNativeNamespace a
++	let a' = map towin (fromRawFilePath a)
+ 	b' <- fromRawFilePath <$> convertToWindowsNativeNamespace b
+-	P.createSymbolicLink a' b'
++	D.createFileLink a' b'
++  where
++	towin '/' = '\\'
++	towin c = c
+ 
+ createLink :: RawFilePath -> RawFilePath -> IO ()
+ createLink a b = do
+@@ -68,10 +86,14 @@ getSymbolicLinkStatus :: RawFilePath -> IO FileStatus
+ getSymbolicLinkStatus p = P.getSymbolicLinkStatus . fromRawFilePath
+ 	=<< convertToWindowsNativeNamespace p
+ 
++{- Like chmod on unix, this follows symlinks. (On Windows, setting the
++ - attributes of a symlink would otherwise only affect the link itself.) -}
+ setFileMode :: RawFilePath -> FileMode -> IO () 
+ setFileMode p m = do
+ 	p' <- fromRawFilePath <$> convertToWindowsNativeNamespace p
+-	P.setFileMode p' m
++	islink <- D.pathIsSymbolicLink p'
++	p'' <- if islink then D.canonicalizePath p' else return p'
++	P.setFileMode p'' m
+ 
+ {- Using renamePath rather than the rename provided in unix-compat
+  - because of this bug https://github.com/jacobstanley/unix-compat/issues/56 -}
