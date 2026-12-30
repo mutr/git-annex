@@ -85,7 +85,8 @@ jobs:
 
       # The Windows build follows the recipe of upstream's author (cabal with
       # the stackage-pinned cabal-stackage.project, and libraries from the
-      # MINGW64 environment of the runner's MSYS2), see
+      # UCRT64 environment of the runner's MSYS2; MINGW64 no longer has the libmagic
+      # and Botan packages), see
       # https://github.com/psychoinformatics-de/git-annex-wheel/pull/28
       - name: Configure build environment
         id: buildenv
@@ -100,17 +101,17 @@ jobs:
             # This tells git-annex where to upgrade itself from.
             echo "UPGRADE_LOCATION=http://downloads.kitenet.net/git-annex/windows/current/git-annex-installer.exe"
           } >> "$GITHUB_ENV"
-          echo 'C:\msys64\mingw64\bin' >> "$GITHUB_PATH"
+          echo 'C:\msys64\ucrt64\bin' >> "$GITHUB_PATH"
 
       - name: Install pkg-config, libmagic and Botan
         run: |
           ghcup run -m -- pacman -Sy --noconfirm --needed \
-            mingw-w64-x86_64-pkg-config \
-            mingw-w64-x86_64-file \
-            mingw-w64-x86_64-libbotan
+            mingw-w64-ucrt-x86_64-pkgconf \
+            mingw-w64-ucrt-x86_64-libmagic \
+            mingw-w64-ucrt-x86_64-libbotan
           pkg-config --modversion libmagic botan-3
           # Build/NullSoftInstaller.hs bundles magic.mgc from the current directory
-          cp /c/msys64/mingw64/share/misc/magic.mgc .
+          cp /c/msys64/ucrt64/share/misc/magic.mgc .
 
       - name: Setup Haskell
         id: setup-haskell
@@ -122,9 +123,9 @@ jobs:
       - name: cabal configure
         run: |
           cabal configure \
-            --extra-prog-path=C:/msys64/mingw64/bin \
-            --extra-include-dirs=C:/msys64/mingw64/include \
-            --extra-lib-dirs=C:/msys64/mingw64/lib
+            --extra-prog-path=C:/msys64/ucrt64/bin \
+            --extra-include-dirs=C:/msys64/ucrt64/include \
+            --extra-lib-dirs=C:/msys64/ucrt64/lib
 
       # Generates dist-newstyle/cache/plan.json, used as the cache key
       - name: Generate cabal plan
@@ -159,7 +160,7 @@ jobs:
       # DLLs of the same name which Git Bash has earlier in PATH.
       - name: Copy linked DLLs
         run: |
-          PATH="/c/msys64/mingw64/bin:$PATH" ldd ./git-annex.exe > ldd.txt
+          PATH="/c/msys64/ucrt64/bin:$PATH" ldd ./git-annex.exe > ldd.txt
           cat ldd.txt
           if grep 'not found' ldd.txt; then
             echo "::error::Some DLLs git-annex.exe is linked to were not found"
